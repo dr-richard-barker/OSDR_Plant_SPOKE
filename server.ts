@@ -3,18 +3,15 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import type { Request, Response } from 'express';
-import { GoogleGenAI } from '@google/genai';
+import { OPENROUTER_MODELS } from './src/data/openRouterModels';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 3000;
+const OPENROUTER_CHAT_COMPLETIONS_URL = 'https://openrouter.ai/api/v1/chat/completions';
 
-type ChatMode = 'general' | 'fast';
 type ChatPersona = 'architect' | 'omics' | 'curator';
-
-const MODEL_BY_MODE: Record<ChatMode, string> = {
-  general: 'gemini-4-hydrogen',
-  fast: 'gemini-3.5-flash-lite',
-};
+type ChatRole = 'user' | 'assistant';
+type ChatMessage = { role: ChatRole; content: string };
 
 const SHARED_DOMAIN_CONTEXT = `
 Core SPOKE-PlantLab & MCP-PlantLab Knowledge Grounding:
@@ -49,48 +46,54 @@ Keep guidance structured, actionable, and compliant with FAIR principles and BSD
 ${SHARED_DOMAIN_CONTEXT}`,
 };
 
-function getAiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
+class OpenRouterRequestError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+    this.name = 'OpenRouterRequestError';
+  }
+}
+
+function getOpenRouterApiKey(): string {
+  const apiKey = process.env.OPENROUTER_API_KEY;
   if (!apiKey) {
-    throw Object.assign(
-      new Error('GEMINI_API_KEY is not configured. Check your API key in Settings > Secrets.'),
-      { status: 500 },
+    throw new OpenRouterRequestError(
+      'OPENROUTER_API_KEY is not configured. Add your key to the server environment.',
+      500,
     );
   }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-  });
+  return apiKey;
 }
 
 function classifyError(err: unknown): { status: number; message: string } {
-  const raw = err as { status?: number; statusCode?: number; message?: string };
-  const status = Number(raw?.status ?? raw?.statusCode ?? 500);
-  const message = raw?.message || 'Unexpected error communicating with Gemini.';
-  const upper = message.toUpperCase();
+  const raw = err as { status?: number; message?: string; name?: string };
+  const status = Number(raw?.status ?? 500);
+  const message = raw?.message || 'Unexpected error communicating with OpenRouter.';
 
-  if (status === 400 || status === 403 || upper.includes('API_KEY_INVALID') || upper.includes('PERMISSION_DENIED')) {
+  if (status === 401 || status === 403) {
     return {
-      status: status === 403 ? 403 : 400,
-      message: 'Gemini API authentication failed. Please check or select your API key in the Settings > Secrets panel.',
+      status,
+      message: 'OpenRouter authentication failed. Check the OPENROUTER_API_KEY configured on the server.',
     };
   }
-  if (status === 429 || upper.includes('RESOURCE_EXHAUSTED')) {
+  if (status === 429) {
     return {
       status: 429,
-      message: 'Gemini API rate limit or quota exceeded. Please wait briefly or check your billing-enabled API key in Settings > Secrets.',
+      message: 'OpenRouter rate limit or quota exceeded. Please wait briefly or check your OpenRouter account.',
     };
   }
-  if (status === 404 || upper.includes('NOT_FOUND')) {
-    return {
-      status: 404,
-      message: `Requested Gemini model was not found: ${message}`,
-    };
+  if (status === 404) {
+    return { status: 404, message: `OpenRouter model was not found: ${message}` };
   }
-  return {
-    status: status >= 400 && status < 600 ? status : 500,
-    message,
-  };
+  if (raw?.name === 'AbortError') {
+    return { status: 499, message: 'The request was cancelled.' };
+  }
+  if (err instanceof OpenRouterRequestError) {
+    return { status, message };
+  }
+  return { status: 502, message: 'Unable to communicate with OpenRouter. Please try again.' };
 }
 
 function isRetryableStatus(status: number): boolean {
@@ -101,44 +104,148 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function sanitizeHistorySteps(raw: unknown): Array<Record<string, unknown>> {
+function sanitizeHistory(raw: unknown): ChatMessage[] {
   if (!Array.isArray(raw)) {
     return [];
   }
-  const allowedTypes = new Set(['user_input', 'model_output', 'thought']);
-  const valid: Array<Record<string, unknown>> = [];
-  for (const item of raw.slice(-50)) {
-    if (item && typeof item === 'object' && !Array.isArray(item)) {
-      const record = item as Record<string, unknown>;
-      if (typeof record.type === 'string' && allowedTypes.has(record.type)) {
-        valid.push(record);
-      }
+
+  return raw.slice(-50).flatMap((item): ChatMessage[] => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      return [];
     }
-  }
-  return valid;
+    const record = item as Record<string, unknown>;
+    if (
+      (record.role !== 'user' && record.role !== 'assistant') ||
+      typeof record.content !== 'string' ||
+      !record.content.trim() ||
+      record.content.length > 12000
+    ) {
+      return [];
+    }
+    return [{ role: record.role, content: record.content }];
+  });
 }
 
 async function createStreamWithRetry(
-  ai: GoogleGenAI,
-  params: Parameters<GoogleGenAI['interactions']['create']>[0],
-) {
-  let lastError: unknown;
+  apiKey: string,
+  model: string,
+  messages: Array<{ role: 'system' | ChatRole; content: string }>,
+  signal: AbortSignal,
+): Promise<globalThis.Response> {
   for (let attempt = 0; attempt < 3; attempt++) {
+    let response: globalThis.Response;
     try {
-      return await ai.interactions.create({
-        ...params,
-        stream: true,
+      response = await fetch(OPENROUTER_CHAT_COMPLETIONS_URL, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+          'HTTP-Referer': process.env.APP_URL || `http://localhost:${PORT}`,
+          'X-Title': 'SPOKE-PlantLab',
+        },
+        body: JSON.stringify({
+          model,
+          messages,
+          stream: true,
+          max_tokens: 4096,
+        }),
+        signal,
       });
     } catch (err) {
-      lastError = err;
-      const { status } = classifyError(err);
-      if (!isRetryableStatus(status) || attempt === 2) {
+      if ((err as { name?: string })?.name === 'AbortError' || attempt === 2) {
         throw err;
       }
       await sleep(500 * Math.pow(2, attempt));
+      continue;
     }
+
+    if (response.ok) {
+      return response;
+    }
+
+    const responseText = await response.text();
+    let providerMessage = '';
+    try {
+      const body = JSON.parse(responseText) as { error?: { message?: unknown } };
+      if (typeof body.error?.message === 'string') {
+        providerMessage = body.error.message;
+      }
+    } catch {
+      // Use the status-based message when OpenRouter did not return JSON.
+    }
+    const error = new OpenRouterRequestError(
+      providerMessage || `OpenRouter request failed with status ${response.status}.`,
+      response.status,
+    );
+    if (!isRetryableStatus(response.status) || attempt === 2) {
+      throw error;
+    }
+    await sleep(500 * Math.pow(2, attempt));
   }
-  throw lastError;
+
+  throw new Error('OpenRouter request failed after retries.');
+}
+
+function readStreamData(data: string): string | null {
+  if (!data || data === '[DONE]') {
+    return null;
+  }
+
+  const payload = JSON.parse(data) as {
+    error?: { message?: unknown };
+    choices?: Array<{ delta?: { content?: unknown } }>;
+  };
+  if (payload.error) {
+    const message = typeof payload.error.message === 'string'
+      ? payload.error.message
+      : 'OpenRouter returned a streaming error.';
+    throw new OpenRouterRequestError(message, 502);
+  }
+
+  const content = payload.choices?.[0]?.delta?.content;
+  return typeof content === 'string' ? content : null;
+}
+
+async function streamResponse(
+  upstream: globalThis.Response,
+  onText: (text: string) => void,
+): Promise<string> {
+  if (!upstream.body) {
+    throw new Error('OpenRouter returned an empty response stream.');
+  }
+
+  const reader = upstream.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let fullText = '';
+
+  const processLine = (line: string) => {
+    if (!line.startsWith('data:')) {
+      return;
+    }
+    const text = readStreamData(line.slice(5).trim());
+    if (text) {
+      fullText += text;
+      onText(text);
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) {
+      break;
+    }
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() ?? '';
+    lines.forEach(processLine);
+  }
+
+  buffer += decoder.decode();
+  if (buffer) {
+    processLine(buffer);
+  }
+  return fullText;
 }
 
 async function startServer() {
@@ -152,8 +259,8 @@ async function startServer() {
   app.post('/api/chat', async (req: Request, res: Response) => {
     const body = req.body as {
       message?: unknown;
-      historySteps?: unknown;
-      mode?: unknown;
+      history?: unknown;
+      model?: unknown;
       persona?: unknown;
     };
 
@@ -167,80 +274,56 @@ async function startServer() {
       return;
     }
 
-    const mode: ChatMode = body?.mode === 'fast' ? 'fast' : 'general';
+    if (
+      typeof body?.model !== 'string' ||
+      !OPENROUTER_MODELS.some((availableModel) => availableModel.id === body.model)
+    ) {
+      res.status(400).json({ error: 'Select a supported OpenRouter model.' });
+      return;
+    }
+
+    const model = body.model;
     const persona: ChatPersona =
       body?.persona === 'omics' || body?.persona === 'curator' ? body.persona : 'architect';
+    const messages = [
+      { role: 'system' as const, content: SYSTEM_INSTRUCTIONS[persona] },
+      ...sanitizeHistory(body?.history),
+      { role: 'user' as const, content: trimmedMessage },
+    ];
 
-    const model = MODEL_BY_MODE[mode];
-    const systemInstruction = SYSTEM_INSTRUCTIONS[persona];
-    const priorSteps = sanitizeHistorySteps(body?.historySteps);
-
-    const userStep = {
-      type: 'user_input' as const,
-      content: [{ type: 'text' as const, text: trimmedMessage }],
-    };
-
-    const input =
-      priorSteps.length === 0
-        ? trimmedMessage
-        : ([...priorSteps, userStep] as Parameters<GoogleGenAI['interactions']['create']>[0]['input']);
-
-    let ai: GoogleGenAI;
+    let apiKey: string;
     try {
-      ai = getAiClient();
+      apiKey = getOpenRouterApiKey();
     } catch (err) {
       const { status, message } = classifyError(err);
       res.status(status).json({ error: message });
       return;
     }
 
-    try {
-      const stream = await createStreamWithRetry(ai, {
-        model,
-        input,
-        system_instruction: systemInstruction,
-        store: false,
-      });
+    const controller = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        controller.abort();
+      }
+    });
 
+    try {
+      const stream = await createStreamWithRetry(apiKey, model, messages, controller.signal);
       res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
       res.setHeader('Cache-Control', 'no-cache, no-transform');
       res.setHeader('Connection', 'keep-alive');
       res.flushHeaders?.();
 
-      let fullText = '';
-      let completedSteps: unknown[] | undefined;
+      const fullText = await streamResponse(stream, (text) => {
+        res.write(`data: ${JSON.stringify({ type: 'delta', text })}\n\n`);
+      });
 
-      for await (const event of stream) {
-        if (event.event_type === 'step.delta' && event.delta.type === 'text' && event.delta.text) {
-          fullText += event.delta.text;
-          res.write(`data: ${JSON.stringify({ type: 'delta', text: event.delta.text })}\n\n`);
-        } else if (event.event_type === 'interaction.completed') {
-          const interaction = event.interaction as { steps?: unknown[]; output_text?: string };
-          if (Array.isArray(interaction.steps) && interaction.steps.length > 0) {
-            completedSteps = interaction.steps;
-          }
-          if (!fullText && typeof interaction.output_text === 'string') {
-            fullText = interaction.output_text;
-            res.write(`data: ${JSON.stringify({ type: 'delta', text: fullText })}\n\n`);
-          }
-        }
-      }
-
-      const fallbackAssistantSteps = fullText
-        ? [{ type: 'model_output', content: [{ type: 'text', text: fullText }] }]
-        : [];
-      const turnSteps = [userStep, ...(completedSteps ?? fallbackAssistantSteps)];
-
-      res.write(
-        `data: ${JSON.stringify({
-          type: 'done',
-          model,
-          persona,
-          turnSteps,
-        })}\n\n`,
-      );
+      res.write(`data: ${JSON.stringify({ type: 'done', model, text: fullText })}\n\n`);
       res.end();
     } catch (err) {
+      if (res.destroyed) {
+        return;
+      }
       const { status, message } = classifyError(err);
       if (res.headersSent) {
         res.write(`data: ${JSON.stringify({ type: 'error', error: message })}\n\n`);
