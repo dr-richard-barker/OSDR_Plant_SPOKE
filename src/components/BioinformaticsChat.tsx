@@ -11,9 +11,14 @@ import {
   Dna,
   Network,
 } from 'lucide-react';
+import {
+  DEFAULT_OPENROUTER_MODEL,
+  OPENROUTER_MODELS,
+  type OpenRouterModelId,
+} from '../data/openRouterModels';
 
-type ChatMode = 'general' | 'fast';
 type ChatPersona = 'architect' | 'omics' | 'curator';
+type ChatHistoryMessage = { role: 'user' | 'assistant'; content: string };
 
 interface ChatMessage {
   id: string;
@@ -71,19 +76,6 @@ const PERSONAS: PersonaConfig[] = [
     ],
   },
 ];
-
-const MODEL_LABELS: Record<ChatMode, { id: string; label: string; detail: string }> = {
-  general: {
-    id: 'gemini-4-hydrogen',
-    label: 'Balanced',
-    detail: 'gemini-4-hydrogen · General reasoning',
-  },
-  fast: {
-    id: 'gemini-3.5-flash-lite',
-    label: 'Fast',
-    detail: 'gemini-3.5-flash-lite · Low-latency lookup',
-  },
-};
 
 function formatTime(): string {
   return new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
@@ -233,9 +225,9 @@ function FormattedMessageBody({ content }: { content: string }) {
 
 export function BioinformaticsChat() {
   const [persona, setPersona] = useState<ChatPersona>('architect');
-  const [mode, setMode] = useState<ChatMode>('general');
+  const [model, setModel] = useState<OpenRouterModelId>(DEFAULT_OPENROUTER_MODEL.id);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [historySteps, setHistorySteps] = useState<Array<Record<string, unknown>>>([]);
+  const [history, setHistory] = useState<ChatHistoryMessage[]>([]);
   const [input, setInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -246,7 +238,7 @@ export function BioinformaticsChat() {
   const abortControllerRef = useRef<AbortController | null>(null);
 
   const activePersona = PERSONAS.find((p) => p.id === persona) ?? PERSONAS[0];
-  const activeModel = MODEL_LABELS[mode];
+  const activeModel = OPENROUTER_MODELS.find((item) => item.id === model) ?? DEFAULT_OPENROUTER_MODEL;
 
   useEffect(() => {
     threadEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
@@ -272,7 +264,7 @@ export function BioinformaticsChat() {
     abortControllerRef.current = null;
     setIsLoading(false);
     setMessages([]);
-    setHistorySteps([]);
+    setHistory([]);
     setError(null);
     setLastFailedPrompt(null);
   };
@@ -311,7 +303,7 @@ export function BioinformaticsChat() {
       isStreaming: true,
     };
 
-    const currentHistorySnapshot = historySteps;
+    const currentHistorySnapshot = history;
     setMessages((prev) => [...prev, userMessage, assistantPlaceholder]);
     setIsLoading(true);
 
@@ -324,8 +316,8 @@ export function BioinformaticsChat() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           message: text,
-          historySteps: currentHistorySnapshot,
-          mode,
+          history: currentHistorySnapshot,
+          model,
           persona,
         }),
         signal: controller.signal,
@@ -353,6 +345,49 @@ export function BioinformaticsChat() {
       let buffer = '';
       let accumulatedText = '';
 
+      const handleEvent = (rawEvent: string) => {
+        const line = rawEvent.trim();
+        if (!line.startsWith('data:')) {
+          return;
+        }
+        const payloadStr = line.slice(5).trim();
+        if (!payloadStr) {
+          return;
+        }
+        const payload = JSON.parse(payloadStr) as {
+          type: 'delta' | 'done' | 'error';
+          text?: string;
+          error?: string;
+          model?: string;
+        };
+
+        if (payload.type === 'delta' && payload.text) {
+          accumulatedText += payload.text;
+          const snapshot = accumulatedText;
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === assistantMsgId ? { ...m, content: snapshot } : m,
+            ),
+          );
+        } else if (payload.type === 'error') {
+          throw new Error(payload.error || 'Error during response generation.');
+        } else if (payload.type === 'done') {
+          const assistantText = accumulatedText || payload.text || '';
+          setHistory((prev) => [
+            ...prev,
+            { role: 'user', content: text },
+            { role: 'assistant', content: assistantText },
+          ]);
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === assistantMsgId
+                ? { ...m, isStreaming: false, model: payload.model ?? m.model }
+                : m,
+            ),
+          );
+        }
+      };
+
       while (true) {
         const { done, value } = await reader.read();
         if (done) {
@@ -362,46 +397,12 @@ export function BioinformaticsChat() {
         const events = buffer.split('\n\n');
         buffer = events.pop() ?? '';
 
-        for (const rawEvent of events) {
-          const line = rawEvent.trim();
-          if (!line.startsWith('data:')) {
-            continue;
-          }
-          const payloadStr = line.slice(5).trim();
-          if (!payloadStr) {
-            continue;
-          }
-          const payload = JSON.parse(payloadStr) as {
-            type: 'delta' | 'done' | 'error';
-            text?: string;
-            error?: string;
-            model?: string;
-            turnSteps?: Array<Record<string, unknown>>;
-          };
+        events.forEach(handleEvent);
+      }
 
-          if (payload.type === 'delta' && payload.text) {
-            accumulatedText += payload.text;
-            const snapshot = accumulatedText;
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === assistantMsgId ? { ...m, content: snapshot } : m,
-              ),
-            );
-          } else if (payload.type === 'error') {
-            throw new Error(payload.error || 'Error during response generation.');
-          } else if (payload.type === 'done') {
-            if (Array.isArray(payload.turnSteps) && payload.turnSteps.length > 0) {
-              setHistorySteps((prev) => [...prev, ...payload.turnSteps!]);
-            }
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === assistantMsgId
-                  ? { ...m, isStreaming: false, model: payload.model ?? m.model }
-                  : m,
-              ),
-            );
-          }
-        }
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        handleEvent(buffer);
       }
 
       setMessages((prev) =>
@@ -411,7 +412,7 @@ export function BioinformaticsChat() {
       if ((err as { name?: string })?.name === 'AbortError') {
         return;
       }
-      const message = err instanceof Error ? err.message : 'Unable to reach Gemini assistant.';
+      const message = err instanceof Error ? err.message : 'Unable to reach OpenRouter.';
       setError(message);
       setLastFailedPrompt(text);
       setMessages((prev) => prev.filter((m) => m.id !== assistantMsgId && m.id !== userMsgId));
@@ -483,33 +484,31 @@ export function BioinformaticsChat() {
           </div>
         </div>
 
-        {/* Model Speed Mode */}
+        {/* OpenRouter Model */}
         <div className="p-4 border-b border-slate-200">
           <div className="flex items-center justify-between">
             <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-              Inference Profile
+              Open-Weight Model
             </span>
             <span className="text-[11px] font-mono text-slate-500">{activeModel.id}</span>
           </div>
-          <div className="mt-2 grid grid-cols-2 gap-1.5 bg-slate-100 p-1 rounded-md border border-slate-200">
-            {(['general', 'fast'] as ChatMode[]).map((m) => {
-              const active = mode === m;
-              return (
-                <button
-                  key={m}
-                  type="button"
-                  onClick={() => setMode(m)}
-                  className={`py-1.5 px-2 text-xs font-medium rounded transition-colors cursor-pointer ${
-                    active
-                      ? 'bg-white text-slate-900 shadow-xs border border-slate-200'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  {MODEL_LABELS[m].label}
-                </button>
-              );
-            })}
-          </div>
+          <select
+            value={model}
+            onChange={(event) => {
+              const selectedModel = OPENROUTER_MODELS.find((item) => item.id === event.target.value);
+              if (selectedModel) {
+                setModel(selectedModel.id);
+              }
+            }}
+            className="mt-2 w-full rounded-md border border-slate-300 bg-white px-2.5 py-2 text-xs text-slate-800 focus:border-teal-700 focus:outline-none focus:ring-1 focus:ring-teal-700"
+            aria-label="Choose an OpenRouter model"
+          >
+            {OPENROUTER_MODELS.map((item) => (
+              <option key={item.id} value={item.id}>
+                {item.label}
+              </option>
+            ))}
+          </select>
           <p className="mt-1.5 text-[11px] text-slate-500">{activeModel.detail}</p>
         </div>
 

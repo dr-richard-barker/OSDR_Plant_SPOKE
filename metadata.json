@@ -2,5 +2,5 @@
   "name": "SPOKE-PlantLab",
   "description": "FAIR plant and crop multi-omics knowledge graph explorer and MCP server toolkit derived from SPOKE-GeneLab.",
   "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_OPENROUTER_API"]
 }
