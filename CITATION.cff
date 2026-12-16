@@ -1,0 +1,27 @@
+cff-version: 1.2.0
+message: "If you use spoke-plantlab or mcp-plantlab in your research, please cite this software."
+title: "SPOKE-Plant-GeneLab: A FAIR Multi-Omics Knowledge Graph and MCP Server for Spaceflight Plant and Crop Biology"
+version: 0.1.0
+date-released: 2026-12-16
+license: BSD-3-Clause
+authors:
+  - family-names: Barker
+    given-names: Richard J.
+    affiliation: Purdue University
+    orcid: "https://orcid.org/0000-0001-5681-9857"
+keywords:
+  - NASA OSDR
+  - GeneLab
+  - Knowledge Graph
+  - Astrobotany
+  - Plant Ontology
+  - Multi-Omics
+  - FAIR Data
+  - Model Context Protocol
+references:
+  - type: software
+    title: "spoke_genelab"
+    repository-code: "https://github.com/BaranziniLab/spoke_genelab"
+  - type: software
+    title: "mcp-genelab"
+    repository-code: "https://github.com/sbl-sdsc/mcp-genelab"

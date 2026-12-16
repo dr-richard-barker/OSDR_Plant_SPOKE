@@ -1,0 +1,35 @@
+{
+  "title": "SPOKE-Plant-GeneLab: A FAIR Multi-Omics Knowledge Graph for Spaceflight Plant and Crop Biology",
+  "upload_type": "software",
+  "license": "BSD-3-Clause",
+  "creators": [
+    {
+      "name": "Barker, Richard J.",
+      "affiliation": "Purdue University",
+      "orcid": "0000-0001-5681-9857"
+    }
+  ],
+  "keywords": [
+    "NASA OSDR",
+    "GeneLab",
+    "Knowledge Graph",
+    "Astrobotany",
+    "Space Biology",
+    "Plant Ontology",
+    "Multi-Omics",
+    "FAIR Data",
+    "MCP"
+  ],
+  "related_identifiers": [
+    {
+      "identifier": "https://github.com/BaranziniLab/spoke_genelab",
+      "relation": "isDerivedFrom",
+      "scheme": "url"
+    },
+    {
+      "identifier": "https://github.com/sbl-sdsc/mcp-genelab",
+      "relation": "isDerivedFrom",
+      "scheme": "url"
+    }
+  ]
+}
