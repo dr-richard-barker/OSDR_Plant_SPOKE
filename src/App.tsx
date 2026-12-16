@@ -1,19 +1,21 @@
 import { useEffect, useState } from 'react';
 import { Download, Moon, Sun } from 'lucide-react';
 import { KnowledgeGraphExplorer } from './components/KnowledgeGraphExplorer';
+import { ExamplesShowcase } from './components/ExamplesShowcase';
 import { MappingWorkbench } from './components/MappingWorkbench';
 import { McpToolSimulator } from './components/McpToolSimulator';
 import { FairRepositoryExplorer } from './components/FairRepositoryExplorer';
 import { BioinformaticsChat } from './components/BioinformaticsChat';
 import { downloadFairRepositoryZip } from './utils/exportRepoZip';
 
-type ActiveView = 'graph' | 'mapping' | 'mcp' | 'repository' | 'chat';
+type ActiveView = 'graph' | 'examples' | 'mapping' | 'mcp' | 'repository' | 'chat';
 type ThemeMode = 'light' | 'dark';
 
 const THEME_STORAGE_KEY = 'spoke-plantlab-theme';
 
 const NAV_ITEMS: Array<{ id: ActiveView; label: string }> = [
   { id: 'graph', label: 'Graph Explorer' },
+  { id: 'examples', label: 'Examples' },
   { id: 'mapping', label: 'Ontology & Orthology' },
   { id: 'mcp', label: 'MCP Tools' },
   { id: 'repository', label: 'FAIR Repository' },
@@ -64,8 +66,8 @@ export default function App() {
           SPOKE-PlantLab
         </button>
 
-        {/* Zone 2: 5 clean single-line text navigation links */}
-        <nav className="flex items-center gap-6 overflow-x-auto" aria-label="Primary navigation">
+        {/* Zone 2: Clean single-line text navigation links */}
+        <nav className="flex items-center gap-5 overflow-x-auto" aria-label="Primary navigation">
           {NAV_ITEMS.map((item) => {
             const isActive = activeView === item.id;
             return (
@@ -122,6 +124,7 @@ export default function App() {
       {/* Active Workspace View */}
       <main className="flex-1 flex flex-col min-h-0">
         {activeView === 'graph' && <KnowledgeGraphExplorer theme={theme} />}
+        {activeView === 'examples' && <ExamplesShowcase />}
         {activeView === 'mapping' && <MappingWorkbench />}
         {activeView === 'mcp' && <McpToolSimulator />}
         {activeView === 'repository' && <FairRepositoryExplorer />}
